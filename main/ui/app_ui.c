@@ -231,12 +231,12 @@ void app_ui_create(void)
     lv_obj_align(s_volume_label, LV_ALIGN_TOP_LEFT, 24, 176);
 
     lv_obj_t *volume_down = create_button(s_screen, "Vol-", volume_down_btn_cb);
-    lv_obj_set_size(volume_down, 72, 38);
-    lv_obj_align(volume_down, LV_ALIGN_TOP_LEFT, 170, 164);
+    lv_obj_set_size(volume_down, 72, 30);
+    lv_obj_align(volume_down, LV_ALIGN_TOP_LEFT, 170, 168);
 
     lv_obj_t *volume_up = create_button(s_screen, "Vol+", volume_up_btn_cb);
-    lv_obj_set_size(volume_up, 72, 38);
-    lv_obj_align(volume_up, LV_ALIGN_TOP_LEFT, 258, 164);
+    lv_obj_set_size(volume_up, 72, 30);
+    lv_obj_align(volume_up, LV_ALIGN_TOP_LEFT, 258, 168);
 
     s_progress_bar = lv_bar_create(s_screen);
     lv_obj_set_size(s_progress_bar, 432, 16);

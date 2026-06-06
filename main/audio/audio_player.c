@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -26,12 +27,14 @@
 #else
 #define AUDIO_PLAYER_TASK_CORE 0
 #endif
-#define AUDIO_PLAYER_DAC_DESC_NUM 6
-#define AUDIO_PLAYER_DAC_BUF_SIZE 2048
-#define AUDIO_PLAYER_RAW_BUF_SIZE 2048
-#define AUDIO_PLAYER_OUT_BUF_SIZE 2048
+#define AUDIO_PLAYER_DAC_DESC_NUM 8
+#define AUDIO_PLAYER_DAC_BUF_SIZE 4092
+#define AUDIO_PLAYER_RAW_BUF_SIZE 8192
+#define AUDIO_PLAYER_OUT_BUF_SIZE 4096
+#define AUDIO_PLAYER_DAC_EVENT_QUEUE_LEN 10
+#define AUDIO_PLAYER_OVERSAMPLE 8
 #define AUDIO_PLAYER_PROGRESS_UPDATE_MS 200
-#define AUDIO_PLAYER_DEFAULT_VOLUME_PERCENT 70
+#define AUDIO_PLAYER_DEFAULT_VOLUME_PERCENT 50
 
 typedef enum {
     AUDIO_PLAYER_CMD_PLAY_PAUSE,
@@ -66,6 +69,8 @@ static bool s_play_requested;
 static atomic_uint s_volume_percent = AUDIO_PLAYER_DEFAULT_VOLUME_PERCENT;
 static int s_resume_track_index = -1;
 static uint32_t s_resume_byte_offset;
+static QueueHandle_t s_dac_event_queue;
+static bool s_dac_async_started;
 
 static void state_lock(void);
 static void state_unlock(void);
@@ -101,6 +106,74 @@ static uint8_t sample_to_dac_u8(int32_t sample)
         sample = 127;
     }
     return (uint8_t)(sample + 128);
+}
+
+static size_t dac_dma_to_sample_capacity(size_t dma_buf_size)
+{
+#if CONFIG_DAC_DMA_AUTO_16BIT_ALIGN
+    return dma_buf_size / 2;
+#else
+    return dma_buf_size;
+#endif
+}
+
+static bool IRAM_ATTR dac_on_convert_done(dac_continuous_handle_t handle,
+                                          const dac_event_data_t *event,
+                                          void *user_data)
+{
+    (void)handle;
+
+    QueueHandle_t queue = (QueueHandle_t)user_data;
+    BaseType_t task_woken = pdFALSE;
+    if (xQueueIsQueueFullFromISR(queue)) {
+        dac_event_data_t dropped;
+        xQueueReceiveFromISR(queue, &dropped, &task_woken);
+    }
+    xQueueSendFromISR(queue, event, &task_woken);
+    return task_woken == pdTRUE;
+}
+
+static esp_err_t dac_start_async(void)
+{
+    if (s_dac_event_queue != NULL) {
+        xQueueReset(s_dac_event_queue);
+    }
+
+    if (s_dac_async_started) {
+        return ESP_OK;
+    }
+
+    ESP_RETURN_ON_ERROR(dac_continuous_start_async_writing(s_dac_handle), TAG, "start DAC async writing failed");
+    s_dac_async_started = true;
+    return ESP_OK;
+}
+
+static void dac_output_idle_level(void)
+{
+    if (s_dac_handle == NULL) {
+        return;
+    }
+
+    if (s_dac_async_started) {
+        esp_err_t ret = dac_continuous_stop_async_writing(s_dac_handle);
+        if (ret == ESP_OK) {
+            s_dac_async_started = false;
+        } else {
+            ESP_LOGW(TAG, "stop DAC async failed: %s", esp_err_to_name(ret));
+        }
+    }
+
+    if (s_dac_event_queue != NULL) {
+        xQueueReset(s_dac_event_queue);
+    }
+
+    uint8_t idle_buf[256];
+    memset(idle_buf, 128, sizeof(idle_buf));
+    size_t loaded = 0;
+    esp_err_t ret = dac_continuous_write_cyclically(s_dac_handle, idle_buf, sizeof(idle_buf), &loaded);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "write DAC idle level failed: %s", esp_err_to_name(ret));
+    }
 }
 
 static void state_lock(void)
@@ -324,14 +397,25 @@ static esp_err_t parse_wav(FILE *file, wav_info_t *wav)
 static esp_err_t dac_prepare(uint32_t sample_rate)
 {
     if (s_dac_handle != NULL && s_dac_sample_rate == sample_rate) {
-        return ESP_OK;
+        return dac_start_async();
     }
 
     if (s_dac_handle != NULL) {
+        if (s_dac_async_started) {
+            dac_continuous_stop_async_writing(s_dac_handle);
+            s_dac_async_started = false;
+        }
         dac_continuous_disable(s_dac_handle);
         dac_continuous_del_channels(s_dac_handle);
         s_dac_handle = NULL;
         s_dac_sample_rate = 0;
+    }
+
+    if (s_dac_event_queue == NULL) {
+        s_dac_event_queue = xQueueCreate(AUDIO_PLAYER_DAC_EVENT_QUEUE_LEN, sizeof(dac_event_data_t));
+        ESP_RETURN_ON_FALSE(s_dac_event_queue != NULL, ESP_ERR_NO_MEM, TAG, "DAC event queue allocation failed");
+    } else {
+        xQueueReset(s_dac_event_queue);
     }
 
     const dac_continuous_config_t cfg = {
@@ -345,17 +429,47 @@ static esp_err_t dac_prepare(uint32_t sample_rate)
     };
 
     ESP_RETURN_ON_ERROR(dac_continuous_new_channels(&cfg, &s_dac_handle), TAG, "create DAC channel failed");
+    const dac_event_callbacks_t callbacks = {
+        .on_convert_done = dac_on_convert_done,
+        .on_stop = NULL,
+    };
+    ESP_RETURN_ON_ERROR(dac_continuous_register_event_callback(s_dac_handle, &callbacks, s_dac_event_queue),
+                        TAG,
+                        "register DAC callback failed");
     ESP_RETURN_ON_ERROR(dac_continuous_enable(s_dac_handle), TAG, "enable DAC failed");
     s_dac_sample_rate = sample_rate;
-    return ESP_OK;
+    return dac_start_async();
 }
 
-static size_t convert_pcm_to_dac(const uint8_t *raw,
-                                 size_t raw_len,
-                                 const wav_info_t *wav,
-                                 uint8_t volume_percent,
-                                 uint8_t *out,
-                                 size_t out_cap)
+static int32_t decode_frame_to_s16(const uint8_t *frame, const wav_info_t *wav, uint8_t volume_percent)
+{
+    int32_t sample;
+    if (wav->bits_per_sample == 8) {
+        if (wav->channels == 1) {
+            sample = ((int32_t)frame[0] - 128) << 8;
+        } else {
+            sample = ((((int32_t)frame[0] + (int32_t)frame[1]) / 2) - 128) << 8;
+        }
+    } else {
+        int16_t left = (int16_t)read_le16(frame);
+        sample = left;
+        if (wav->channels == 2) {
+            int16_t right = (int16_t)read_le16(frame + 2);
+            sample = ((int32_t)left + (int32_t)right) / 2;
+        }
+    }
+
+    return (sample * volume_percent) / 100;
+}
+
+static size_t convert_pcm_to_dac_oversampled(const uint8_t *raw,
+                                             size_t raw_len,
+                                             const wav_info_t *wav,
+                                             uint8_t volume_percent,
+                                             uint8_t *out,
+                                             size_t out_cap,
+                                             int32_t *last_sample,
+                                             bool *has_last_sample)
 {
     const size_t bytes_per_sample = wav->bits_per_sample / 8;
     const size_t frame_size = bytes_per_sample * wav->channels;
@@ -364,34 +478,27 @@ static size_t convert_pcm_to_dac(const uint8_t *raw,
     }
 
     size_t frames = raw_len / frame_size;
-    if (frames > out_cap) {
-        frames = out_cap;
+    if (frames > out_cap / AUDIO_PLAYER_OVERSAMPLE) {
+        frames = out_cap / AUDIO_PLAYER_OVERSAMPLE;
     }
 
+    size_t out_len = 0;
     for (size_t i = 0; i < frames; i++) {
         const uint8_t *frame = raw + i * frame_size;
-        if (wav->bits_per_sample == 8) {
-            int32_t sample;
-            if (wav->channels == 1) {
-                sample = (int32_t)frame[0] - 128;
-            } else {
-                sample = ((int32_t)frame[0] + (int32_t)frame[1]) / 2 - 128;
-            }
-            sample = (sample * volume_percent) / 100;
-            out[i] = sample_to_dac_u8(sample);
-        } else {
-            int16_t left = (int16_t)read_le16(frame);
-            int32_t sample = left;
-            if (wav->channels == 2) {
-                int16_t right = (int16_t)read_le16(frame + 2);
-                sample = ((int32_t)left + (int32_t)right) / 2;
-            }
-            sample = (sample * volume_percent) / 100;
-            out[i] = sample_to_dac_u8(sample >> 8);
+        int32_t sample = decode_frame_to_s16(frame, wav, volume_percent);
+        int32_t previous = *has_last_sample ? *last_sample : sample;
+
+        for (uint32_t step = 1; step <= AUDIO_PLAYER_OVERSAMPLE && out_len < out_cap; step++) {
+            int32_t interpolated = previous +
+                                   ((sample - previous) * (int32_t)step) / AUDIO_PLAYER_OVERSAMPLE;
+            out[out_len++] = sample_to_dac_u8(interpolated >> 8);
         }
+
+        *last_sample = sample;
+        *has_last_sample = true;
     }
 
-    return frames;
+    return out_len;
 }
 
 static void select_track_delta(int delta)
@@ -472,7 +579,7 @@ static void play_current_track(void)
         return;
     }
 
-    ret = dac_prepare(wav.sample_rate);
+    ret = dac_prepare(wav.sample_rate * AUDIO_PLAYER_OVERSAMPLE);
     if (ret != ESP_OK) {
         fclose(file);
         set_state(AUDIO_PLAYER_STATUS_ERROR, "DAC init failed");
@@ -483,15 +590,30 @@ static void play_current_track(void)
     set_wav_info(&wav);
     set_state(AUDIO_PLAYER_STATUS_PLAYING, "Playing");
 
-    uint8_t raw_buf[AUDIO_PLAYER_RAW_BUF_SIZE];
-    uint8_t out_buf[AUDIO_PLAYER_OUT_BUF_SIZE];
+    uint8_t *raw_buf = malloc(AUDIO_PLAYER_RAW_BUF_SIZE);
+    uint8_t *out_buf = malloc(AUDIO_PLAYER_OUT_BUF_SIZE);
+    if (raw_buf == NULL || out_buf == NULL) {
+        free(raw_buf);
+        free(out_buf);
+        dac_output_idle_level();
+        fclose(file);
+        set_state(AUDIO_PLAYER_STATUS_ERROR, "Audio buffer allocation failed");
+        s_play_requested = false;
+        return;
+    }
+
     uint32_t played_bytes = get_resume_offset(track_index, &wav);
     uint32_t remaining = wav.data_size - played_bytes;
     uint32_t last_progress_ms = 0;
     const size_t frame_size = (wav.bits_per_sample / 8) * wav.channels;
+    int32_t last_sample = 0;
+    bool has_last_sample = false;
 
     if (played_bytes > 0) {
         if (fseek(file, wav.data_offset + played_bytes, SEEK_SET) != 0) {
+            free(raw_buf);
+            free(out_buf);
+            dac_output_idle_level();
             fclose(file);
             clear_resume_offset();
             set_state(AUDIO_PLAYER_STATUS_ERROR, "Resume seek failed");
@@ -506,7 +628,23 @@ static void play_current_track(void)
             break;
         }
 
-        size_t to_read = remaining > sizeof(raw_buf) ? sizeof(raw_buf) : remaining;
+        dac_event_data_t evt_data;
+        if (xQueueReceive(s_dac_event_queue, &evt_data, pdMS_TO_TICKS(10)) != pdTRUE) {
+            continue;
+        }
+
+        size_t sample_capacity = dac_dma_to_sample_capacity(evt_data.buf_size);
+        if (sample_capacity > AUDIO_PLAYER_OUT_BUF_SIZE) {
+            sample_capacity = AUDIO_PLAYER_OUT_BUF_SIZE;
+        }
+
+        size_t to_read = (sample_capacity / AUDIO_PLAYER_OVERSAMPLE) * frame_size;
+        if (to_read > AUDIO_PLAYER_RAW_BUF_SIZE) {
+            to_read = AUDIO_PLAYER_RAW_BUF_SIZE;
+        }
+        if (to_read > remaining) {
+            to_read = remaining;
+        }
         to_read -= to_read % frame_size;
         if (to_read == 0) {
             break;
@@ -516,16 +654,35 @@ static void play_current_track(void)
         if (read_len == 0) {
             break;
         }
+        read_len -= read_len % frame_size;
+        if (read_len == 0) {
+            break;
+        }
         remaining -= read_len;
         played_bytes += read_len;
 
+        memset(out_buf, 128, sample_capacity);
         uint8_t volume_percent = get_volume_percent();
-        size_t out_len = convert_pcm_to_dac(raw_buf, read_len, &wav, volume_percent, out_buf, sizeof(out_buf));
-        if (out_len > 0) {
+        size_t out_len = convert_pcm_to_dac_oversampled(raw_buf,
+                                                        read_len,
+                                                        &wav,
+                                                        volume_percent,
+                                                        out_buf,
+                                                        sample_capacity,
+                                                        &last_sample,
+                                                        &has_last_sample);
+        if (out_len > 0 || remaining == 0) {
             size_t loaded = 0;
-            ret = dac_continuous_write(s_dac_handle, out_buf, out_len, &loaded, 1000);
-            if (ret != ESP_OK) {
-                ESP_LOGE(TAG, "DAC write failed: %s", esp_err_to_name(ret));
+            ret = dac_continuous_write_asynchronously(s_dac_handle,
+                                                      evt_data.buf,
+                                                      evt_data.buf_size,
+                                                      out_buf,
+                                                      out_len,
+                                                      &loaded);
+            if (ret != ESP_OK || loaded == 0) {
+                ESP_LOGE(TAG, "DAC async write failed: %s loaded=%u",
+                         esp_err_to_name(ret),
+                         (unsigned)loaded);
                 set_state(AUDIO_PLAYER_STATUS_ERROR, "DAC write failed");
                 s_play_requested = false;
                 break;
@@ -537,10 +694,12 @@ static void play_current_track(void)
             set_position_from_bytes(played_bytes, &wav);
             last_progress_ms = position_ms;
         }
-
-        vTaskDelay(pdMS_TO_TICKS(1));
+        taskYIELD();
     }
 
+    dac_output_idle_level();
+    free(raw_buf);
+    free(out_buf);
     fclose(file);
 
     if (s_play_requested && remaining == 0) {

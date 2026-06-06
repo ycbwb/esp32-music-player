@@ -1,5 +1,17 @@
 idf_component_register(
-    SRCS "app_ui.c" "xpt2046.c" "audio_player.c" "sd_card.c" "st7796s.c" "main.c"
-    INCLUDE_DIRS "."
+    SRCS
+        "app/main.c"
+        "audio/audio_player.c"
+        "display/st7796s.c"
+        "storage/sd_card.c"
+        "touch/xpt2046.c"
+        "ui/app_ui.c"
+    INCLUDE_DIRS
+        "audio"
+        "board"
+        "display"
+        "storage"
+        "touch"
+        "ui"
     REQUIRES esp_driver_gpio esp_driver_spi esp_lcd esp_timer lvgl fatfs sdmmc esp_driver_sdspi esp_driver_dac
 )
