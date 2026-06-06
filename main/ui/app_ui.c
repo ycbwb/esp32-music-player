@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "audio_player.h"
 #include "lvgl.h"
@@ -25,6 +26,15 @@ static lv_obj_t *s_play_label;
 static lv_obj_t *s_progress_bar;
 static uint8_t s_ui_volume_percent = UI_DEFAULT_VOLUME_PERCENT;
 static uint32_t s_last_volume_click_tick;
+static int32_t s_progress_value = -1;
+
+static void label_set_text_if_changed(lv_obj_t *label, const char *text)
+{
+    const char *current = lv_label_get_text(label);
+    if (current == NULL || strcmp(current, text) != 0) {
+        lv_label_set_text(label, text);
+    }
+}
 
 static void format_time(uint32_t ms, char *buf, size_t buf_size)
 {
@@ -139,44 +149,54 @@ static void ui_timer_cb(lv_timer_t *timer)
     audio_player_get_state(&state);
 
     if (state.track_count > 0) {
-        lv_label_set_text_fmt(s_track_index_label, "%02d/%02d",
-                              state.track_index + 1,
-                              state.track_count);
-        lv_label_set_text(s_track_label, state.track_name);
+        char track_index[32];
+        snprintf(track_index, sizeof(track_index), "%02d/%02d", state.track_index + 1, state.track_count);
+        label_set_text_if_changed(s_track_index_label, track_index);
+        label_set_text_if_changed(s_track_label, state.track_name);
     } else {
-        lv_label_set_text(s_track_index_label, "--/--");
-        lv_label_set_text(s_track_label, "No WAV track");
+        label_set_text_if_changed(s_track_index_label, "--/--");
+        label_set_text_if_changed(s_track_label, "No audio track");
     }
 
-    lv_label_set_text_fmt(s_status_label, "%s - %s", status_text(state.status), state.message);
+    char status[128];
+    snprintf(status, sizeof(status), "%s - %s", status_text(state.status), state.message);
+    label_set_text_if_changed(s_status_label, status);
 
     if (state.sample_rate > 0) {
         char position[8];
         char duration[8];
+        char info[96];
         format_time(state.position_ms, position, sizeof(position));
         format_time(state.duration_ms, duration, sizeof(duration));
-        lv_label_set_text_fmt(s_info_label, "%s/%s  %lu Hz  %u-bit  %s",
-                              position,
-                              duration,
-                              (unsigned long)state.sample_rate,
-                              state.bits_per_sample,
-                              state.channels == 2 ? "stereo" : "mono");
+        snprintf(info,
+                 sizeof(info),
+                 "%s/%s  %lu Hz  %u-bit  %s",
+                 position,
+                 duration,
+                 (unsigned long)state.sample_rate,
+                 state.bits_per_sample,
+                 state.channels == 2 ? "stereo" : "mono");
+        label_set_text_if_changed(s_info_label, info);
     } else {
-        lv_label_set_text(s_info_label, "PCM WAV: 8/16-bit, mono/stereo");
+        label_set_text_if_changed(s_info_label, "WAV/FLAC: PCM output, mono/stereo");
     }
 
-    lv_label_set_text(s_play_label, state.status == AUDIO_PLAYER_STATUS_PLAYING ? "Pause" : "Play");
+    label_set_text_if_changed(s_play_label, state.status == AUDIO_PLAYER_STATUS_PLAYING ? "Pause" : "Play");
     s_ui_volume_percent = state.volume_percent;
-    lv_label_set_text_fmt(s_volume_label, "Volume %u%%", state.volume_percent);
+    char volume[24];
+    snprintf(volume, sizeof(volume), "Volume %u%%", state.volume_percent);
+    label_set_text_if_changed(s_volume_label, volume);
 
+    int32_t progress = 0;
     if (state.duration_ms > 0) {
-        uint32_t progress = (state.position_ms * 100U) / state.duration_ms;
+        progress = (int32_t)((state.position_ms * 100U) / state.duration_ms);
         if (progress > 100U) {
             progress = 100U;
         }
-        lv_bar_set_value(s_progress_bar, (int32_t)progress, LV_ANIM_OFF);
-    } else {
-        lv_bar_set_value(s_progress_bar, 0, LV_ANIM_OFF);
+    }
+    if (progress != s_progress_value) {
+        lv_bar_set_value(s_progress_bar, progress, LV_ANIM_OFF);
+        s_progress_value = progress;
     }
 }
 
@@ -199,7 +219,7 @@ void app_ui_create(void)
     lv_obj_set_style_bg_grad_color(s_screen, lv_color_hex(0x1D2A34), LV_PART_MAIN);
     lv_obj_set_style_bg_grad_dir(s_screen, LV_GRAD_DIR_VER, LV_PART_MAIN);
 
-    s_title_label = create_label(s_screen, "TF WAV PLAYER", lv_color_hex(0xF7FAFC), &lv_font_montserrat_14);
+    s_title_label = create_label(s_screen, "TF AUDIO PLAYER", lv_color_hex(0xF7FAFC), &lv_font_montserrat_14);
     lv_obj_set_width(s_title_label, 260);
     lv_obj_align(s_title_label, LV_ALIGN_TOP_LEFT, 18, 14);
 
@@ -222,7 +242,7 @@ void app_ui_create(void)
     lv_obj_set_width(s_status_label, 430);
     lv_obj_align(s_status_label, LV_ALIGN_TOP_LEFT, 24, 126);
 
-    s_info_label = create_label(s_screen, "PCM WAV: 8/16-bit, mono/stereo", lv_color_hex(0x85D5C8), &lv_font_montserrat_14);
+    s_info_label = create_label(s_screen, "WAV/FLAC: PCM output, mono/stereo", lv_color_hex(0x85D5C8), &lv_font_montserrat_14);
     lv_obj_set_width(s_info_label, 430);
     lv_obj_align(s_info_label, LV_ALIGN_TOP_LEFT, 24, 152);
 

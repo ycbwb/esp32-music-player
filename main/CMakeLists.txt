@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "app/main.c"
         "audio/audio_player.c"
+        "audio/audio_decoder.c"
         "display/st7796s.c"
         "storage/sd_card.c"
         "touch/xpt2046.c"
