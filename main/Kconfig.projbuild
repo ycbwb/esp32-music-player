@@ -1,0 +1,19 @@
+menu "Music player"
+
+choice AUDIO_OUTPUT_MODE
+    prompt "Audio output mode"
+    default AUDIO_OUTPUT_I2S_PCM5102A
+
+    config AUDIO_OUTPUT_INTERNAL_DAC
+        bool "ESP32 internal DAC"
+        help
+            Output audio through ESP32 DAC channel 1 on GPIO26.
+
+    config AUDIO_OUTPUT_I2S_PCM5102A
+        bool "I2S PCM5102A"
+        help
+            Output audio through an external PCM5102A DAC using I2S.
+
+endchoice
+
+endmenu

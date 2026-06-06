@@ -13,5 +13,5 @@ idf_component_register(
         "storage"
         "touch"
         "ui"
-    REQUIRES esp_driver_gpio esp_driver_spi esp_lcd esp_timer lvgl fatfs sdmmc esp_driver_sdspi esp_driver_dac
+    REQUIRES esp_driver_gpio esp_driver_spi esp_lcd esp_timer lvgl fatfs sdmmc esp_driver_sdspi esp_driver_dac esp_driver_i2s
 )

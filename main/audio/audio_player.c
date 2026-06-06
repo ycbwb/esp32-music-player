@@ -4,11 +4,17 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
 #include "driver/dac_continuous.h"
+#elif CONFIG_AUDIO_OUTPUT_I2S_PCM5102A
+#include "driver/i2s_std.h"
+#endif
+#include "board_pins.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -27,12 +33,16 @@
 #else
 #define AUDIO_PLAYER_TASK_CORE 0
 #endif
-#define AUDIO_PLAYER_DAC_DESC_NUM 8
-#define AUDIO_PLAYER_DAC_BUF_SIZE 4092
 #define AUDIO_PLAYER_RAW_BUF_SIZE 8192
 #define AUDIO_PLAYER_OUT_BUF_SIZE 4096
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
+#define AUDIO_PLAYER_DAC_DESC_NUM 8
+#define AUDIO_PLAYER_DAC_BUF_SIZE 4092
 #define AUDIO_PLAYER_DAC_EVENT_QUEUE_LEN 10
 #define AUDIO_PLAYER_OVERSAMPLE 8
+#else
+#define AUDIO_PLAYER_OVERSAMPLE 1
+#endif
 #define AUDIO_PLAYER_PROGRESS_UPDATE_MS 200
 #define AUDIO_PLAYER_DEFAULT_VOLUME_PERCENT 50
 
@@ -63,14 +73,21 @@ static audio_player_state_t s_state = {
     .message = "Mounting TF card...",
 };
 static char s_tracks[AUDIO_PLAYER_MAX_TRACKS][AUDIO_PLAYER_MAX_PATH_LEN];
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
 static dac_continuous_handle_t s_dac_handle;
 static uint32_t s_dac_sample_rate;
+#elif CONFIG_AUDIO_OUTPUT_I2S_PCM5102A
+static i2s_chan_handle_t s_i2s_tx_handle;
+static uint32_t s_i2s_sample_rate;
+#endif
 static bool s_play_requested;
 static atomic_uint s_volume_percent = AUDIO_PLAYER_DEFAULT_VOLUME_PERCENT;
 static int s_resume_track_index = -1;
 static uint32_t s_resume_byte_offset;
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
 static QueueHandle_t s_dac_event_queue;
 static bool s_dac_async_started;
+#endif
 
 static void state_lock(void);
 static void state_unlock(void);
@@ -98,6 +115,7 @@ static uint8_t get_volume_percent(void)
     return (uint8_t)atomic_load(&s_volume_percent);
 }
 
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
 static uint8_t sample_to_dac_u8(int32_t sample)
 {
     if (sample < -128) {
@@ -175,6 +193,90 @@ static void dac_output_idle_level(void)
         ESP_LOGW(TAG, "write DAC idle level failed: %s", esp_err_to_name(ret));
     }
 }
+#endif
+
+#if CONFIG_AUDIO_OUTPUT_I2S_PCM5102A
+static esp_err_t i2s_output_enable(void)
+{
+    if (s_i2s_tx_handle == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    return i2s_channel_enable(s_i2s_tx_handle);
+}
+
+static void i2s_output_idle_level(void)
+{
+    if (s_i2s_tx_handle == NULL) {
+        return;
+    }
+
+    int32_t silence[256 * 2] = {0};
+    size_t written = 0;
+    esp_err_t ret = i2s_channel_write(s_i2s_tx_handle, silence, sizeof(silence), &written, 100);
+    if (ret != ESP_OK) {
+        ESP_LOGD(TAG, "write I2S silence failed: %s", esp_err_to_name(ret));
+    }
+
+    ret = i2s_channel_disable(s_i2s_tx_handle);
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "disable I2S failed: %s", esp_err_to_name(ret));
+    }
+}
+
+static esp_err_t i2s_prepare(uint32_t sample_rate)
+{
+    if (s_i2s_tx_handle != NULL && s_i2s_sample_rate == sample_rate) {
+        esp_err_t ret = i2s_output_enable();
+        if (ret == ESP_ERR_INVALID_STATE) {
+            return ESP_OK;
+        }
+        return ret;
+    }
+
+    if (s_i2s_tx_handle != NULL) {
+        i2s_channel_disable(s_i2s_tx_handle);
+        i2s_del_channel(s_i2s_tx_handle);
+        s_i2s_tx_handle = NULL;
+        s_i2s_sample_rate = 0;
+    }
+
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num = 8;
+    chan_cfg.dma_frame_num = 256;
+    chan_cfg.auto_clear = true;
+
+    ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_i2s_tx_handle, NULL), TAG, "create I2S TX channel failed");
+
+    const i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(sample_rate),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = BOARD_AUDIO_I2S_BCK_GPIO,
+            .ws = BOARD_AUDIO_I2S_LRCK_GPIO,
+            .dout = BOARD_AUDIO_I2S_DIN_GPIO,
+            .din = I2S_GPIO_UNUSED,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false,
+            },
+        },
+    };
+
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_i2s_tx_handle, &std_cfg), TAG, "init I2S std mode failed");
+    ESP_RETURN_ON_ERROR(i2s_channel_enable(s_i2s_tx_handle), TAG, "enable I2S failed");
+    s_i2s_sample_rate = sample_rate;
+
+    ESP_LOGI(TAG, "I2S PCM5102A output: DIN=%d BCK=%d LRCK=%d sample_rate=%lu",
+             BOARD_AUDIO_I2S_DIN_GPIO,
+             BOARD_AUDIO_I2S_BCK_GPIO,
+             BOARD_AUDIO_I2S_LRCK_GPIO,
+             (unsigned long)sample_rate);
+    return ESP_OK;
+}
+#endif
 
 static void state_lock(void)
 {
@@ -394,6 +496,7 @@ static esp_err_t parse_wav(FILE *file, wav_info_t *wav)
     return ESP_OK;
 }
 
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
 static esp_err_t dac_prepare(uint32_t sample_rate)
 {
     if (s_dac_handle != NULL && s_dac_sample_rate == sample_rate) {
@@ -440,7 +543,9 @@ static esp_err_t dac_prepare(uint32_t sample_rate)
     s_dac_sample_rate = sample_rate;
     return dac_start_async();
 }
+#endif
 
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
 static int32_t decode_frame_to_s16(const uint8_t *frame, const wav_info_t *wav, uint8_t volume_percent)
 {
     int32_t sample;
@@ -461,7 +566,62 @@ static int32_t decode_frame_to_s16(const uint8_t *frame, const wav_info_t *wav, 
 
     return (sample * volume_percent) / 100;
 }
+#endif
 
+static int16_t clamp_s16(int32_t sample)
+{
+    if (sample < INT16_MIN) {
+        return INT16_MIN;
+    }
+    if (sample > INT16_MAX) {
+        return INT16_MAX;
+    }
+    return (int16_t)sample;
+}
+
+#if CONFIG_AUDIO_OUTPUT_I2S_PCM5102A
+static size_t convert_pcm_to_i2s_stereo(const uint8_t *raw,
+                                        size_t raw_len,
+                                        const wav_info_t *wav,
+                                        uint8_t volume_percent,
+                                        int32_t *out,
+                                        size_t frame_cap)
+{
+    const size_t bytes_per_sample = wav->bits_per_sample / 8;
+    const size_t frame_size = bytes_per_sample * wav->channels;
+    if (frame_size == 0) {
+        return 0;
+    }
+
+    size_t frames = raw_len / frame_size;
+    if (frames > frame_cap) {
+        frames = frame_cap;
+    }
+
+    for (size_t i = 0; i < frames; i++) {
+        const uint8_t *frame = raw + i * frame_size;
+        int32_t left;
+        int32_t right;
+
+        if (wav->bits_per_sample == 8) {
+            left = ((int32_t)frame[0] - 128) << 8;
+            right = wav->channels == 2 ? (((int32_t)frame[1] - 128) << 8) : left;
+        } else {
+            left = (int16_t)read_le16(frame);
+            right = wav->channels == 2 ? (int16_t)read_le16(frame + 2) : left;
+        }
+
+        left = (left * volume_percent) / 100;
+        right = (right * volume_percent) / 100;
+        out[i * 2] = ((int32_t)clamp_s16(left)) << 16;
+        out[i * 2 + 1] = ((int32_t)clamp_s16(right)) << 16;
+    }
+
+    return frames * 2 * sizeof(int32_t);
+}
+#endif
+
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
 static size_t convert_pcm_to_dac_oversampled(const uint8_t *raw,
                                              size_t raw_len,
                                              const wav_info_t *wav,
@@ -499,6 +659,27 @@ static size_t convert_pcm_to_dac_oversampled(const uint8_t *raw,
     }
 
     return out_len;
+}
+#endif
+
+static esp_err_t audio_output_prepare(uint32_t sample_rate)
+{
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
+    return dac_prepare(sample_rate * AUDIO_PLAYER_OVERSAMPLE);
+#elif CONFIG_AUDIO_OUTPUT_I2S_PCM5102A
+    return i2s_prepare(sample_rate);
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+static void audio_output_idle_level(void)
+{
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
+    dac_output_idle_level();
+#elif CONFIG_AUDIO_OUTPUT_I2S_PCM5102A
+    i2s_output_idle_level();
+#endif
 }
 
 static void select_track_delta(int delta)
@@ -579,10 +760,10 @@ static void play_current_track(void)
         return;
     }
 
-    ret = dac_prepare(wav.sample_rate * AUDIO_PLAYER_OVERSAMPLE);
+    ret = audio_output_prepare(wav.sample_rate);
     if (ret != ESP_OK) {
         fclose(file);
-        set_state(AUDIO_PLAYER_STATUS_ERROR, "DAC init failed");
+        set_state(AUDIO_PLAYER_STATUS_ERROR, "Audio output init failed");
         s_play_requested = false;
         return;
     }
@@ -595,7 +776,7 @@ static void play_current_track(void)
     if (raw_buf == NULL || out_buf == NULL) {
         free(raw_buf);
         free(out_buf);
-        dac_output_idle_level();
+        audio_output_idle_level();
         fclose(file);
         set_state(AUDIO_PLAYER_STATUS_ERROR, "Audio buffer allocation failed");
         s_play_requested = false;
@@ -606,14 +787,16 @@ static void play_current_track(void)
     uint32_t remaining = wav.data_size - played_bytes;
     uint32_t last_progress_ms = 0;
     const size_t frame_size = (wav.bits_per_sample / 8) * wav.channels;
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
     int32_t last_sample = 0;
     bool has_last_sample = false;
+#endif
 
     if (played_bytes > 0) {
         if (fseek(file, wav.data_offset + played_bytes, SEEK_SET) != 0) {
             free(raw_buf);
             free(out_buf);
-            dac_output_idle_level();
+            audio_output_idle_level();
             fclose(file);
             clear_resume_offset();
             set_state(AUDIO_PLAYER_STATUS_ERROR, "Resume seek failed");
@@ -628,6 +811,7 @@ static void play_current_track(void)
             break;
         }
 
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
         dac_event_data_t evt_data;
         if (xQueueReceive(s_dac_event_queue, &evt_data, pdMS_TO_TICKS(10)) != pdTRUE) {
             continue;
@@ -639,6 +823,10 @@ static void play_current_track(void)
         }
 
         size_t to_read = (sample_capacity / AUDIO_PLAYER_OVERSAMPLE) * frame_size;
+#elif CONFIG_AUDIO_OUTPUT_I2S_PCM5102A
+        const size_t i2s_frame_capacity = AUDIO_PLAYER_OUT_BUF_SIZE / (2 * sizeof(int32_t));
+        size_t to_read = i2s_frame_capacity * frame_size;
+#endif
         if (to_read > AUDIO_PLAYER_RAW_BUF_SIZE) {
             to_read = AUDIO_PLAYER_RAW_BUF_SIZE;
         }
@@ -661,6 +849,7 @@ static void play_current_track(void)
         remaining -= read_len;
         played_bytes += read_len;
 
+#if CONFIG_AUDIO_OUTPUT_INTERNAL_DAC
         memset(out_buf, 128, sample_capacity);
         uint8_t volume_percent = get_volume_percent();
         size_t out_len = convert_pcm_to_dac_oversampled(raw_buf,
@@ -688,6 +877,33 @@ static void play_current_track(void)
                 break;
             }
         }
+#elif CONFIG_AUDIO_OUTPUT_I2S_PCM5102A
+        uint8_t volume_percent = get_volume_percent();
+        size_t out_len = convert_pcm_to_i2s_stereo(raw_buf,
+                                                   read_len,
+                                                   &wav,
+                                                   volume_percent,
+                                                   (int32_t *)out_buf,
+                                                   i2s_frame_capacity);
+        size_t total_written = 0;
+        while (total_written < out_len) {
+            size_t written = 0;
+            ret = i2s_channel_write(s_i2s_tx_handle,
+                                    out_buf + total_written,
+                                    out_len - total_written,
+                                    &written,
+                                    portMAX_DELAY);
+            if (ret != ESP_OK || written == 0) {
+                ESP_LOGE(TAG, "I2S write failed: %s written=%u",
+                         esp_err_to_name(ret),
+                         (unsigned)written);
+                set_state(AUDIO_PLAYER_STATUS_ERROR, "I2S write failed");
+                s_play_requested = false;
+                break;
+            }
+            total_written += written;
+        }
+#endif
 
         uint32_t position_ms = (uint32_t)(((uint64_t)(played_bytes / frame_size) * 1000ULL) / wav.sample_rate);
         if (position_ms == 0 || position_ms - last_progress_ms >= AUDIO_PLAYER_PROGRESS_UPDATE_MS || remaining == 0) {
@@ -697,7 +913,7 @@ static void play_current_track(void)
         taskYIELD();
     }
 
-    dac_output_idle_level();
+    audio_output_idle_level();
     free(raw_buf);
     free(out_buf);
     fclose(file);
