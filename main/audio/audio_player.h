@@ -5,7 +5,7 @@
 
 #include "esp_err.h"
 
-#define AUDIO_PLAYER_MAX_NAME_LEN 128
+#define AUDIO_PLAYER_MAX_NAME_LEN 256
 #define AUDIO_PLAYER_MAX_MESSAGE_LEN 96
 
 typedef enum {

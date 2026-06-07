@@ -13,6 +13,19 @@
 #define FPS_REFRESH_PERIOD_MS 1000
 #define UI_DEFAULT_VOLUME_PERCENT 70
 
+#ifndef LV_FONT_SOURCE_HAN_SANS_SC_14_FULL
+#define LV_FONT_SOURCE_HAN_SANS_SC_14_FULL 1
+#endif
+
+#if LV_FONT_SOURCE_HAN_SANS_SC_14_FULL
+LV_FONT_DECLARE(lv_font_source_han_sans_sc_14_full);
+#define UI_CJK_FONT (&lv_font_source_han_sans_sc_14_full)
+#else
+#define UI_CJK_FONT (&lv_font_montserrat_14)
+#endif
+
+#define UI_TEXT_FONT (&lv_font_montserrat_14)
+
 static lv_obj_t *s_screen;
 static lv_obj_t *s_title_label;
 static lv_obj_t *s_track_index_label;
@@ -86,7 +99,7 @@ static lv_obj_t *create_button(lv_obj_t *parent, const char *text, lv_event_cb_t
     lv_obj_t *label = lv_label_create(button);
     lv_label_set_text(label, text);
     lv_obj_set_style_text_color(label, lv_color_white(), LV_PART_MAIN);
-    lv_obj_set_style_text_font(label, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_font(label, UI_TEXT_FONT, LV_PART_MAIN);
     lv_obj_center(label);
 
     return button;
@@ -219,34 +232,34 @@ void app_ui_create(void)
     lv_obj_set_style_bg_grad_color(s_screen, lv_color_hex(0x1D2A34), LV_PART_MAIN);
     lv_obj_set_style_bg_grad_dir(s_screen, LV_GRAD_DIR_VER, LV_PART_MAIN);
 
-    s_title_label = create_label(s_screen, "TF AUDIO PLAYER", lv_color_hex(0xF7FAFC), &lv_font_montserrat_14);
+    s_title_label = create_label(s_screen, "TF AUDIO PLAYER", lv_color_hex(0xF7FAFC), UI_TEXT_FONT);
     lv_obj_set_width(s_title_label, 260);
     lv_obj_align(s_title_label, LV_ALIGN_TOP_LEFT, 18, 14);
 
-    s_fps_label = create_label(s_screen, "FPS --", lv_color_hex(0x70D6FF), &lv_font_montserrat_14);
+    s_fps_label = create_label(s_screen, "FPS --", lv_color_hex(0x70D6FF), UI_TEXT_FONT);
     lv_obj_align(s_fps_label, LV_ALIGN_TOP_RIGHT, -18, 14);
 
-    s_flush_label = create_label(s_screen, "Flush --/s", lv_color_hex(0xB8E7F5), &lv_font_montserrat_14);
+    s_flush_label = create_label(s_screen, "Flush --/s", lv_color_hex(0xB8E7F5), UI_TEXT_FONT);
     lv_obj_align(s_flush_label, LV_ALIGN_TOP_RIGHT, -18, 36);
 
-    s_track_index_label = create_label(s_screen, "--/--", lv_color_hex(0xB7C6D0), &lv_font_montserrat_14);
+    s_track_index_label = create_label(s_screen, "--/--", lv_color_hex(0xB7C6D0), UI_TEXT_FONT);
     lv_obj_set_width(s_track_index_label, 64);
     lv_obj_align(s_track_index_label, LV_ALIGN_TOP_LEFT, 24, 76);
 
-    s_track_label = create_label(s_screen, "Scanning TF card...", lv_color_white(), &lv_font_montserrat_14);
+    s_track_label = create_label(s_screen, "Scanning TF card...", lv_color_white(), UI_CJK_FONT);
     lv_label_set_long_mode(s_track_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_width(s_track_label, 452);
     lv_obj_align(s_track_label, LV_ALIGN_TOP_LEFT, 24, 96);
 
-    s_status_label = create_label(s_screen, "Mounting TF card...", lv_color_hex(0xB7C6D0), &lv_font_montserrat_14);
+    s_status_label = create_label(s_screen, "Mounting TF card...", lv_color_hex(0xB7C6D0), UI_TEXT_FONT);
     lv_obj_set_width(s_status_label, 430);
     lv_obj_align(s_status_label, LV_ALIGN_TOP_LEFT, 24, 126);
 
-    s_info_label = create_label(s_screen, "WAV/FLAC: PCM output, mono/stereo", lv_color_hex(0x85D5C8), &lv_font_montserrat_14);
+    s_info_label = create_label(s_screen, "WAV/FLAC: PCM output, mono/stereo", lv_color_hex(0x85D5C8), UI_TEXT_FONT);
     lv_obj_set_width(s_info_label, 430);
     lv_obj_align(s_info_label, LV_ALIGN_TOP_LEFT, 24, 152);
 
-    s_volume_label = create_label(s_screen, "Volume 70%", lv_color_hex(0xD9E4EA), &lv_font_montserrat_14);
+    s_volume_label = create_label(s_screen, "Volume 70%", lv_color_hex(0xD9E4EA), UI_TEXT_FONT);
     lv_obj_set_width(s_volume_label, 116);
     lv_obj_align(s_volume_label, LV_ALIGN_TOP_LEFT, 24, 176);
 

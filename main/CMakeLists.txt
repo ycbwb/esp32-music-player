@@ -7,6 +7,7 @@ idf_component_register(
         "storage/sd_card.c"
         "touch/xpt2046.c"
         "ui/app_ui.c"
+        "ui/fonts/lv_font_source_han_sans_sc_14_full.c"
     INCLUDE_DIRS
         "audio"
         "board"
@@ -14,5 +15,6 @@ idf_component_register(
         "storage"
         "touch"
         "ui"
+        "ui/fonts"
     REQUIRES esp_driver_gpio esp_driver_spi esp_lcd esp_timer lvgl fatfs sdmmc esp_driver_sdspi esp_driver_dac esp_driver_i2s
 )
